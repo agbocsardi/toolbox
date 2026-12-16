@@ -8,10 +8,12 @@ import urllib.request
 from datetime import datetime
 from typing import Any
 
-from .models import APP_UA, TZ, clean_station_name, delay_minutes
+from .models import APP_UA, TZ, clean_station_name, delay_minutes, strip_html
 
 BASE_URL = "https://api.transitous.org/api/v1"
 RAIL_MODES = {"RAIL", "HIGHSPEED_RAIL", "LONG_DISTANCE", "NIGHT_RAIL", "REGIONAL_FAST_RAIL", "REGIONAL_RAIL", "SUBURBAN"}
+LONG_DISTANCE_MODES_PARAM = "HIGHSPEED_RAIL,LONG_DISTANCE,NIGHT_RAIL"
+ALL_RAIL_MODES_PARAM = "HIGHSPEED_RAIL,LONG_DISTANCE,NIGHT_RAIL,REGIONAL_FAST_RAIL,REGIONAL_RAIL,SUBURBAN"
 
 
 def _get(path: str, params: dict[str, Any], timeout: int = 15) -> Any:
@@ -26,6 +28,10 @@ def geocode_stop(query: str) -> dict[str, Any]:
     hits = _get("geocode", {"text": query, "type": "STOP"})
     if not hits:
         raise ValueError(f"Transitous: stop not found for '{query}'")
+    for h in hits[:5]:
+        modes = set(h.get("modes") or [])
+        if modes & RAIL_MODES:
+            return h
     return hits[0]
 
 
@@ -33,6 +39,33 @@ def _parse_iso(val: str | None) -> datetime | None:
     if not val:
         return None
     return datetime.fromisoformat(val.replace("Z", "+00:00")).astimezone(TZ)
+
+
+def _extract_alerts(raw_alerts: list[dict[str, Any]] | None, ref_dt: datetime | None) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for al in raw_alerts or []:
+        periods = al.get("impactPeriod") or []
+        if ref_dt and periods:
+            active = False
+            for p in periods:
+                start = _parse_iso(p.get("start"))
+                end = _parse_iso(p.get("end"))
+                if (start is None or ref_dt >= start) and (end is None or ref_dt <= end):
+                    active = True
+                    break
+            if not active:
+                continue
+        head = strip_html(al.get("headerText") or "")
+        text = strip_html(al.get("descriptionText") or "")
+        if not head and not text:
+            continue
+        key = f"{head}|{text[:80]}"
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"kind": "GTFS-RT", "head": head or al.get("effect", "ALERT"), "text": text or head, "prio": ""})
+    return out
 
 
 def plan(
@@ -89,7 +122,7 @@ def plan(
                 "arr_platform_sched": apl_s,
                 "arr_platform_changed": bool(apl and apl_s and apl != apl_s),
                 "cancelled": bool(lg.get("cancelled")),
-                "alerts": [],
+                "alerts": _extract_alerts(lg.get("alerts"), ds or when),
                 "_dep_eff": dr or ds,
                 "_arr_eff": ar or as_,
             })
@@ -139,11 +172,13 @@ def board(
     long_distance: bool = False,
 ) -> dict[str, Any]:
     st = geocode_stop(station)
+    mode_param = LONG_DISTANCE_MODES_PARAM if long_distance else ALL_RAIL_MODES_PARAM
     res = _get("stoptimes", {
         "stopId": st["id"],
         "time": when.astimezone(TZ).isoformat(),
         "arriveBy": "true" if board_type == "arr" else "false",
-        "n": limit * 3,
+        "n": max(limit, 15),
+        "mode": mode_param,
     })
     rows = []
     for item in res.get("stopTimes", []):
@@ -161,6 +196,7 @@ def board(
             tr = _parse_iso(place.get("departure")) if item.get("realTime") else None
         pl = place.get("track") or place.get("scheduledTrack")
         pl_s = place.get("scheduledTrack")
+        raw_alerts = (item.get("alerts") or []) + (place.get("alerts") or [])
         rows.append({
             "train": str(item.get("routeShortName") or item.get("tripShortName") or mode).strip(),
             "direction": clean_station_name(item.get("headsign", "")),
@@ -171,10 +207,24 @@ def board(
             "platform_sched": pl_s,
             "platform_changed": bool(pl and pl_s and pl != pl_s),
             "cancelled": bool(place.get("cancelled") or item.get("cancelled")),
-            "alerts": [],
+            "alerts": _extract_alerts(raw_alerts, ts or when),
         })
         if len(rows) >= limit:
             break
+
+    # Drop station/network-wide notices repeated on many rows of the same board
+    if len(rows) >= 3:
+        counts: dict[str, int] = {}
+        for r in rows:
+            for al in r["alerts"]:
+                k = f"{al['head']}|{al['text'][:80]}"
+                counts[k] = counts.get(k, 0) + 1
+        threshold = max(3, len(rows) // 2 + 1)
+        for r in rows:
+            r["alerts"] = [
+                al for al in r["alerts"]
+                if counts.get(f"{al['head']}|{al['text'][:80]}", 0) < threshold
+            ]
 
     return {
         "engine": "transitous",

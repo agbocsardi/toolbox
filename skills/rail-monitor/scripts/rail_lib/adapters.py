@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import gzip
 import json
 import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from .hafas import oebb_call
-from .models import APP_UA, TZ, UA, clean_station_name, strip_html
+from .models import APP_UA, TZ, UA, clean_station_name, now_local, strip_html
 
 
 @dataclass(frozen=True)
@@ -230,7 +231,7 @@ def fetch_be_board(station: str, board_type: str, when: datetime, limit: int = 1
     rows = []
     for item in raw_list:
         veh = str(item.get("vehicleinfo", {}).get("shortname") or item.get("vehicle", "")).replace("BE.NMBS.", "")
-        if long_distance and not any(veh.upper().startswith(p) for p in ("IC", "EC", "EST", "TGV", "ICE", "THA", "INT")):
+        if long_distance and not any(veh.upper().startswith(p) for p in ("IC", "EC", "ECD", "EST", "EUR", "TGV", "ICE", "THA", "INT", "GV", "ES", "NJ", "EN", "FLX", "WB", "RGJ")):
             continue
         ts = datetime.fromtimestamp(int(item["time"]), tz=TZ) if item.get("time") else None
         delay_s = int(item.get("delay", 0) or 0)
@@ -453,6 +454,105 @@ def fetch_it_disruptions(hours: int = 24, include_works: bool = False) -> list[d
 
 
 # ---------------------------------------------------------------------------
+# FR — SNCF Voyageurs SIRI-SX Lite (via transport.data.gouv.fr NAP)
+# ---------------------------------------------------------------------------
+
+def fetch_fr_disruptions(hours: int = 24, include_works: bool = False) -> list[dict[str, Any]]:
+    req = urllib.request.Request(
+        "https://proxy.transport.data.gouv.fr/resource/sncf-siri-lite-situation-exchange",
+        headers={"User-Agent": APP_UA, "Accept-Encoding": "gzip"},
+    )
+    with urllib.request.urlopen(req, timeout=18) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+
+    root = ET.fromstring(raw)
+    ns = {"s": "http://www.siri.org.uk/siri"}
+    xml_lang = "{http://www.w3.org/XML/1998/namespace}lang"
+    now = now_local()
+    horizon = now + timedelta(hours=hours)
+
+    def pick_lang(el: ET.Element, tag: str) -> str:
+        by_lang: dict[str, str] = {}
+        for node in el.findall(f"s:{tag}", ns):
+            val = strip_html(node.text or "")
+            if val:
+                by_lang[node.attrib.get(xml_lang, "").lower()] = val
+        return by_lang.get("en") or by_lang.get("fr") or next(iter(by_lang.values()), "")
+
+    def parse_iso(val: str | None) -> datetime | None:
+        if not val:
+            return None
+        try:
+            return datetime.fromisoformat(val.replace("Z", "+00:00")).astimezone(TZ)
+        except ValueError:
+            return None
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for el in root.findall(".//s:PtSituationElement", ns):
+        start_dt = parse_iso(el.findtext(".//s:ValidityPeriod/s:StartTime", "", ns))
+        end_dt = parse_iso(el.findtext(".//s:ValidityPeriod/s:EndTime", "", ns))
+        if end_dt and end_dt < now:
+            continue
+        if start_dt and start_dt > horizon:
+            continue
+
+        summ = pick_lang(el, "Summary").lstrip(": ").strip()
+        desc = pick_lang(el, "Description").lstrip(": ").strip()
+        detail = pick_lang(el, "Detail").lstrip(": ").strip()
+        body = desc or detail
+        if not summ and not body:
+            continue
+        generic_summ = summ.rstrip(":").lower() in ("more information", "plus d'information", "information")
+        if generic_summ and body:
+            title = body[:120]
+            full_text = body
+        else:
+            short_ctx = body.split(".")[0][:100].strip() if body else ""
+            if summ and short_ctx and short_ctx.lower() not in summ.lower():
+                title = f"{summ} — {short_ctx}"[:120]
+            else:
+                title = (summ or body)[:120]
+            full_text = f"{summ}: {body}".strip(": ") if (summ and body and body != summ) else (body or summ)
+        low = full_text.lower()
+
+        is_work = any(w in low for w in ("travaux", "engineering work", "maintenance work", "works on", "chantier"))
+        if is_work and not include_works:
+            continue
+        if not include_works and any(w in low for w in ("affluence", "attendance", "positionnement rame", "ascenseur", "escalator", "guichet")):
+            continue
+
+        trains = sorted({(n.text or "").strip() for n in el.findall(".//s:TrainNumberRef", ns) if (n.text or "").strip()})
+        train_suffix = f" [trains: {', '.join(trains[:5])}{'…' if len(trains) > 5 else ''}]" if trains else ""
+
+        dedup_key = f"{title[:80]}|{body[:100]}"
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        if is_work:
+            kind, sev = "engineering-work", "INFO"
+        elif any(w in low for w in ("interromp", "supprim", "cancel", "suspend", "ne circulera pas", "will not run", "collision", "accident", "disrupted", "bloqué", "blocked")):
+            kind, sev = "disruption", "CRIT"
+        else:
+            kind, sev = "disruption", "WARN"
+
+        sit_id = (el.findtext("s:SituationNumber", "", ns) or title[:20]).strip()
+        items.append({
+            "source": "FR:SNCF",
+            "country": "FR",
+            "id": f"fr-sncf-{sit_id[-28:]}",
+            "kind": kind,
+            "severity": sev,
+            "title": title,
+            "text": f"{full_text}{train_suffix}",
+        })
+    return items
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -461,6 +561,7 @@ ADAPTERS: dict[str, CountryAdapter] = {
     "DE": CountryAdapter("DE", "DE:DB-InfraGO (strecken-info.de)", "Live German track faults & closures", disruptions=fetch_de_disruptions),
     "AT": CountryAdapter("AT", "AT:ÖBB (HAFAS HIM)", "Live Austrian & cross-border HIM alerts", disruptions=fetch_at_disruptions),
     "BE": CountryAdapter("BE", "BE:iRail (NMBS/SNCB)", "Live Belgian disruptions & station boards", disruptions=fetch_be_disruptions, board=fetch_be_board),
+    "FR": CountryAdapter("FR", "FR:SNCF (transport.data.gouv.fr)", "Live French TGV/IC/TER SIRI-SX disruptions", disruptions=fetch_fr_disruptions),
     "CH": CountryAdapter("CH", "CH:OpenData (transport.opendata.ch)", "Live Swiss SBB station boards", board=fetch_ch_board),
     "HU": CountryAdapter("HU", "HU:MÁVinform (RSS)", "Live Hungarian MÁV disruption alerts", disruptions=fetch_hu_disruptions),
     "NO": CountryAdapter("NO", "NO:Entur (SIRI-SX)", "Live Norwegian rail situations (Vy/SJ/Go-Ahead)", disruptions=fetch_no_disruptions),

@@ -28,6 +28,9 @@ from .models import (
 OEBB_URL = "https://fahrplan.oebb.at/bin/mgate.exe"
 OEBB_AUTH = {"type": "AID", "aid": "OWDL4fE4ixNiPBBm"}
 OEBB_CLIENT = {"id": "OEBB", "type": "IPH", "name": "oebbPROD-iOS", "v": 6050600}
+# ÖBB HAFAS product class bitmask for long-distance trains:
+# 1 (ICE/RJX/TGV/EUR) | 2 (EC/RJ) | 4 (IC/NJ/EN) | 8 (D/open-access: GV/FLX/RGJ/ES) | 4096 (Westbahn WB)
+LONG_DISTANCE_PROD_MASK = 1 | 2 | 4 | 8 | 4096
 
 DISRUPTION_WORDS = (
     "delay", "cancel", "divert", "disrupt", "work", "replac", "bus",
@@ -84,7 +87,7 @@ def resolve_station(query: str) -> tuple[str, str]:
         name = loc.get("name", "")
         pcls = int(loc.get("pCls", 0) or 0)
         is_rail_eva = 1 if len(ext) == 7 and ext[:2] in EVA_COUNTRY else 0
-        has_long_dist = 1 if (pcls & 0b111) else 0
+        has_long_dist = 1 if (pcls & LONG_DISTANCE_PROD_MASK) else 0
         no_ubahn = 0 if ("(U)" in name or "(Bus)" in name or "(Tram)" in name) else 1
         return (is_rail_eva, has_long_dist, no_ubahn)
 
@@ -157,7 +160,7 @@ def trip_search(
     if direct:
         req["maxChg"] = 0
     if high_speed:
-        req["jnyFltrL"] = [{"type": "PROD", "mode": "INC", "value": "3"}]
+        req["jnyFltrL"] = [{"type": "PROD", "mode": "INC", "value": str(LONG_DISTANCE_PROD_MASK)}]
 
     res = oebb_call("TripSearch", req)
     common = res.get("common", {})
@@ -259,7 +262,7 @@ def station_board(
         "maxJny": limit,
     }
     if long_distance:
-        req["jnyFltrL"] = [{"type": "PROD", "mode": "INC", "value": "3"}]
+        req["jnyFltrL"] = [{"type": "PROD", "mode": "INC", "value": str(LONG_DISTANCE_PROD_MASK)}]
 
     res = oebb_call("StationBoard", req)
     common = res.get("common", {})
@@ -349,6 +352,7 @@ def _parse_journey_details(jid: str, date_str: str) -> dict[str, Any]:
         "train": prod,
         "date": base_date,
         "jid": jid,
+        "live": any(s["dep_rt"] is not None or s["arr_rt"] is not None for s in stops),
         "cancelled": bool(jny.get("isCncl")) or (bool(stops) and all((s["arr_cancelled"] or s["dep_cancelled"]) for s in stops)),
         "alerts": extract_messages(jny.get("msgL", []), common),
         "stops": stops,

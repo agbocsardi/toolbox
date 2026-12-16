@@ -15,8 +15,8 @@ Core engines (zero auth):
 
 Country adapters (zero auth, auto-selected by station country):
   - NL (Rijdende Treinen), DE (DB InfraGO), AT (ÖBB HIM), BE (iRail),
-    CH (transport.opendata.ch), HU (MÁVinform), NO (Entur), ES (Renfe),
-    IT (ViaggiaTreno).
+    FR (SNCF SIRI-SX), CH (transport.opendata.ch), HU (MÁVinform),
+    NO (Entur), ES (Renfe), IT (ViaggiaTreno).
 
 Exit codes for `watch`:
   0 = OK (or no new/worsened issues with --only-changes)
@@ -144,7 +144,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         return 0
 
     cncl = " [CANCELLED]" if data["cancelled"] else ""
-    print(f"{data['train']} ({data['date']}){cncl}")
+    rt_lbl = "" if data.get("live", True) else " [scheduled only — no live RT]"
+    print(f"{data['train']} ({data['date']}){cncl}{rt_lbl}")
     if data.get("other_candidates") and not (args.from_station or args.to_station):
         print(f"  (Other matches: {'; '.join(data['other_candidates'][:3])} — pass --from/--to to disambiguate)")
     for al in data["alerts"]:
@@ -341,10 +342,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
             or (s_to is not None and s_to["arr_cancelled"])
         )
 
+        has_rt = dep_rt is not None or arr_rt is not None
         lr = {
             "train": tdata["train"],
             "from": s_from["station"] if s_from else lcfg["from"],
             "to": s_to["station"] if s_to else lcfg["to"],
+            "live": has_rt,
             "dep_sched": dep_sched.isoformat() if dep_sched else None,
             "dep_rt": dep_rt.isoformat() if dep_rt else None,
             "dep_delay_min": dep_d,
@@ -380,6 +383,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 add_finding("WARN", "DELAY", f"{tdata['train']} delayed +{max_d}m (dep {fmt_delay(dep_d)}, arr {fmt_delay(arr_d)})", f"delay:{tdata['train']}:{bucket}")
             if s_from and s_from["platform_changed"]:
                 add_finding("WARN", "PLATFORM_CHANGE", f"{tdata['train']} at {lr['from']}: Pl {s_from['platform_sched']} -> {s_from['platform']}", f"pl:{tdata['train']}:{s_from['platform']}")
+            if not has_rt and dep_sched:
+                now = now_local()
+                win_start = dep_sched - timedelta(hours=2)
+                win_end = (arr_sched or dep_sched) + timedelta(minutes=30)
+                if win_start <= now <= win_end:
+                    add_finding("WARN", "NO_LIVE_DATA", f"{tdata['train']} ({lr['from']} -> {lr['to']}): no live RT prognosis (status unknown, scheduled only)", f"nort:{tdata['train']}")
 
         for al in tdata["alerts"]:
             if al["kind"] == "HIM":
@@ -517,7 +526,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             apl = fmt_pl(lr.get("arr_platform"), lr.get("arr_platform_sched"), lr.get("arr_platform_changed", False))
             dpl_s = f" ({dpl})" if dpl else ""
             apl_s = f" ({apl})" if apl else ""
-            cncl = "  [CANCELLED]" if lr["cancelled"] else ""
+            cncl = "  [CANCELLED]" if lr["cancelled"] else ("" if lr.get("live", True) else "  [no live RT]")
             print(f"  {idx_l+1}. {ds}{dd} {lr['from']}{dpl_s} -> {as_}{ad} {lr['to']}{apl_s}  [{lr['train']}]{cncl}")
             if idx_l < len(leg_results) - 1 and "error" not in leg_results[idx_l + 1]:
                 nxt = leg_results[idx_l + 1]
@@ -631,7 +640,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # disruptions
     sd = sub.add_parser("disruptions", help="Unified disruption sweep across European country adapters")
-    sd.add_argument("--countries", help="Comma-separated ISO codes (e.g. 'NL,DE,AT,HU,BE,NO,ES,IT' or 'all')")
+    sd.add_argument("--countries", help="Comma-separated ISO codes (e.g. 'NL,DE,AT,FR,HU,BE,NO,ES,IT' or 'all')")
     sd.add_argument("--all-europe", action="store_true", help="Query every registered European disruption adapter")
     sd.add_argument("--source", help="Single country code alias (backwards-compatible with nl/de/at/all)")
     sd.add_argument("--corridor", nargs="?", const="nl-at", help=f"Named corridor preset ({', '.join(sorted(CORRIDOR_PRESETS))}; default nl-at)")

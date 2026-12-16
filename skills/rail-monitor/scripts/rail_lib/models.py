@@ -50,6 +50,13 @@ KNOWN_STATIONS: dict[str, tuple[str, str]] = {
     "rotterdam": ("8400530", "Rotterdam Centraal"),
     "rotterdam centraal": ("8400530", "Rotterdam Centraal"),
     "den haag": ("8400282", "Den Haag Centraal"),
+    "den haag hs": ("8400280", "Den Haag HS"),
+    "haarlem": ("8400285", "Haarlem"),
+    "amersfoort": ("8400055", "Amersfoort Centraal"),
+    "amersfoort centraal": ("8400055", "Amersfoort Centraal"),
+    "deventer": ("8400173", "Deventer"),
+    "hengelo": ("8400316", "Hengelo"),
+    "roosendaal": ("8400526", "Roosendaal"),
     "eindhoven": ("8400206", "Eindhoven Centraal"),
     "venlo": ("8400644", "Venlo"),
     # DE
@@ -89,8 +96,18 @@ KNOWN_STATIONS: dict[str, tuple[str, str]] = {
     "mannheim": ("8000244", "Mannheim Hbf"),
     "stuttgart": ("8000096", "Stuttgart Hbf"),
     "hannover": ("8000152", "Hannover Hbf"),
+    "bad bentheim": ("8000879", "Bad Bentheim"),
+    "osnabruck": ("8000294", "Osnabrück Hbf"),
+    "osnabrück": ("8000294", "Osnabrück Hbf"),
+    "osnabrück hbf": ("8000294", "Osnabrück Hbf"),
+    "braunschweig": ("8000049", "Braunschweig Hbf"),
+    "braunschweig hbf": ("8000049", "Braunschweig Hbf"),
+    "magdeburg": ("8010224", "Magdeburg Hbf"),
+    "magdeburg hbf": ("8010224", "Magdeburg Hbf"),
     "berlin": ("8096101", "Berlin Hbf"),
     "berlin hbf": ("8096101", "Berlin Hbf"),
+    "berlin-spandau": ("8010404", "Berlin-Spandau"),
+    "berlin spandau": ("8010404", "Berlin-Spandau"),
     "hamburg": ("8002549", "Hamburg Hbf"),
     "hamburg hbf": ("8002549", "Hamburg Hbf"),
     # AT
@@ -116,6 +133,9 @@ KNOWN_STATIONS: dict[str, tuple[str, str]] = {
     "antwerp": ("8800007", "Antwerpen Centraal"),
     "antwerpen": ("8800007", "Antwerpen Centraal"),
     "antwerpen centraal": ("8800007", "Antwerpen Centraal"),
+    "gent": ("8800031", "Gent St Pieters"),
+    "gent-sint-pieters": ("8800031", "Gent St Pieters"),
+    "gent st pieters": ("8800031", "Gent St Pieters"),
     # CH
     "zurich": ("8503000", "Zürich HB"),
     "zürich": ("8503000", "Zürich HB"),
@@ -130,6 +150,8 @@ KNOWN_STATIONS: dict[str, tuple[str, str]] = {
     "paris nord": ("8700014", "Paris Nord"),
     "paris est": ("8700011", "Paris Est"),
     "paris gare de lyon": ("8700012", "Paris Gare de Lyon"),
+    "arras": ("8700071", "Arras(F)"),
+    "amiens": ("8700001", "Amiens"),
     "strasbourg": ("8700023", "Strasbourg"),
     "lyon": ("8700152", "Lyon Part Dieu"),
     # HU / CZ / SK / IT / ES / NO / GB
@@ -189,7 +211,24 @@ CORRIDOR_PRESETS: dict[str, tuple[list[str], list[str]]] = {
         ["BE", "NL"],
         [
             "bruxelles", "brussel", "antwerpen", "antwerp", "breda", "rotterdam",
-            "schiphol", "amsterdam", "den haag", "eurostar", "eurocity",
+            "schiphol", "amsterdam", "den haag", "roosendaal", "gent", "eurostar", "eurocity", "govolta",
+        ],
+    ),
+    "nl-berlin": (
+        ["NL", "DE"],
+        [
+            "amsterdam", "hilversum", "baarn", "amersfoort", "apeldoorn", "deventer",
+            "hengelo", "bad bentheim", "rheine", "osnabrück", "osnabrueck", "hannover",
+            "braunschweig", "magdeburg", "wolfsburg", "stendal", "spandau", "berlin", "govolta",
+        ],
+    ),
+    "nl-paris": (
+        ["NL", "BE", "FR"],
+        [
+            "amsterdam", "haarlem", "schiphol", "den haag", "rotterdam", "lage zwaluwe",
+            "breda", "roosendaal", "antwerpen", "antwerp", "gent", "bruxelles", "brussel",
+            "lille", "arras", "amiens", "creil", "paris", "paris-nord", "paris nord",
+            "eurostar", "govolta",
         ],
     ),
     "de-ch": (

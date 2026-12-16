@@ -14,6 +14,7 @@ Plan routes, inspect individual trains and live station boards, sweep national d
   - `DE` — DB InfraGO `strecken-info.de` (live German track faults & optional closures)
   - `AT` — ÖBB HAFAS HIM (Austrian & cross-border alerts)
   - `BE` — iRail (NMBS/SNCB disruptions & live station boards)
+  - `FR` — SNCF Voyageurs SIRI-SX via `transport.data.gouv.fr` (live French TGV/IC/TER disruptions)
   - `CH` — Swiss OpenData `transport.opendata.ch` (SBB live station boards)
   - `HU` — MÁVinform RSS (Hungarian MÁV disruption alerts)
   - `NO` — Entur SIRI-SX (Norwegian rail situations)

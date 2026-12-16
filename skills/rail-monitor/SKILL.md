@@ -1,6 +1,6 @@
 ---
 name: rail-monitor
-description: "Monitor live European train situations, plan routes, check station boards, sweep national disruptions, and run multi-leg journey health checks across Europe using ÖBB HAFAS, Transitous GTFS-RT, and national adapters (NL, DE, AT, BE, CH, HU, NO, ES, IT)."
+description: "Monitor live European train situations, plan routes, check station boards, sweep national disruptions, and run multi-leg journey health checks across Europe using ÖBB HAFAS, Transitous GTFS-RT, and national adapters (NL, DE, AT, BE, FR, CH, HU, NO, ES, IT)."
 ---
 
 # Rail Monitor
@@ -13,7 +13,7 @@ Use `scripts/rail.py` relative to this skill directory via `uv run` (`uv run scr
   - `hafas` (default): pan-European routing, stop-by-stop train tracking, station boards, and live real-time data for DE/AT and many cross-border services.
   - `transitous`: pan-European GTFS + GTFS-RT routing and station boards across 30+ European countries (use `--engine transitous` where HAFAS lacks domestic real-time coverage).
 - **Country adapters (`scripts/rail_lib/adapters.py`)**:
-  - Disruptions: `NL` (Rijdende Treinen), `DE` (DB InfraGO `strecken-info.de`), `AT` (ÖBB HIM), `BE` (iRail), `HU` (MÁVinform), `NO` (Entur), `ES` (Renfe GTFS-RT), `IT` (ViaggiaTreno).
+  - Disruptions: `NL` (Rijdende Treinen), `DE` (DB InfraGO `strecken-info.de`), `AT` (ÖBB HIM), `BE` (iRail), `FR` (SNCF SIRI-SX), `HU` (MÁVinform), `NO` (Entur), `ES` (Renfe GTFS-RT), `IT` (ViaggiaTreno).
   - National liveboards (`board --engine auto`): `BE` (iRail), `CH` (`transport.opendata.ch`), else HAFAS or Transitous.
 
 Run `uv run scripts/rail.py providers` to see all available engines, country adapters, and corridor presets.
