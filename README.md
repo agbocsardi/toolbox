@@ -7,6 +7,7 @@ Everything here is built around [uv](https://docs.astral.sh/uv/) — the only th
 | Tool | What it does | Requirements |
 | --- | --- | --- |
 | [rail-monitor](skills/rail-monitor/) | Plan routes, check live trains/boards, sweep national disruptions, and run multi-leg journey checks across Europe. | [uv](https://docs.astral.sh/uv/), internet |
+| [cycling-routes](skills/cycling-routes/) | Plan cycling routes and export a GPX track and map preview. | [uv](https://docs.astral.sh/uv/); internet or local map data |
 
 Skills live in `skills/`; standalone tools live in `tools/`. Read a tool's instructions and scripts before running or installing them.
 
