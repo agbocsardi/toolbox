@@ -1,0 +1,25 @@
+{
+  "name": "Amsterdam -> Vienna Example Monitor",
+  "date": "2030-01-15",
+  "thresholds": {
+    "warn_delay_min": 10,
+    "crit_delay_min": 25,
+    "min_transfer_min": 10,
+    "tight_transfer_min": 15
+  },
+  "legs": [
+    {
+      "train": "ICE 121",
+      "from": "Amsterdam Centraal",
+      "to": "Frankfurt(Main)Hbf"
+    },
+    {
+      "train": "ICE 229",
+      "from": "Frankfurt(Main)Hbf",
+      "to": "Wien Hbf"
+    }
+  ],
+  "rescue_to": "Wien Hbf",
+  "disruption_hours": 24,
+  "include_works": false
+}
