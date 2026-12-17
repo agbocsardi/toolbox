@@ -97,8 +97,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         for li, leg in enumerate(t["legs"]):
             ds = fmt_hm(datetime.fromisoformat(leg["dep_sched"])) if leg["dep_sched"] else "--:--"
             as_ = fmt_hm(datetime.fromisoformat(leg["arr_sched"])) if leg["arr_sched"] else "--:--"
-            dd = f" {fmt_delay(leg['dep_delay_min'])}" if leg["dep_delay_min"] else ""
-            ad = f" {fmt_delay(leg['arr_delay_min'])}" if leg["arr_delay_min"] else ""
+            dd = f" {fmt_delay(leg['dep_delay_min'])}" if leg["dep_delay_min"] is not None else ""
+            ad = f" {fmt_delay(leg['arr_delay_min'])}" if leg["arr_delay_min"] is not None else ""
             dpl = fmt_pl(leg["dep_platform"], leg["dep_platform_sched"], leg["dep_platform_changed"])
             apl = fmt_pl(leg["arr_platform"], leg["arr_platform_sched"], leg["arr_platform_changed"])
             dpl_s = f" ({dpl})" if dpl else ""
@@ -335,6 +335,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
         arr_rt = datetime.fromisoformat(s_to["arr_rt"]) if (s_to and s_to["arr_rt"]) else None
         dep_d = s_from["dep_delay_min"] if s_from else None
         arr_d = s_to["arr_delay_min"] if s_to else None
+        dep_pl = s_from["platform"] if s_from else None
+        dep_pl_sched = s_from["platform_sched"] if s_from else None
+        dep_pl_chg = s_from["platform_changed"] if s_from else False
+        arr_pl = s_to["platform"] if s_to else None
+        arr_pl_sched = s_to["platform_sched"] if s_to else None
+        arr_pl_chg = s_to["platform_changed"] if s_to else False
 
         cancelled = (
             tdata["cancelled"]
@@ -342,24 +348,61 @@ def cmd_watch(args: argparse.Namespace) -> int:
             or (s_to is not None and s_to["arr_cancelled"])
         )
 
+        rt_sources: set[str] = set()
+        if dep_rt is not None or arr_rt is not None:
+            rt_sources.add("hafas")
+
+        # Fallback to Transitous GTFS-RT when HAFAS lacks live RT (e.g. domestic NS / regional operators)
+        if not cancelled and s_from and s_to:
+            dest_hint = tdata["stops"][-1]["station"] if tdata["stops"] else lcfg["to"]
+            if dep_rt is None and dep_sched is not None:
+                try:
+                    trt = transitous.lookup_stop_rt(s_from["station"], dep_sched, tdata["train"], is_arrival=False, dest_hint=dest_hint)
+                    if trt:
+                        dep_rt = trt["rt"]
+                        dep_d = trt["delay_min"]
+                        if trt["platform"]:
+                            dep_pl = trt["platform"]
+                            dep_pl_sched = trt["platform_sched"] or dep_pl_sched
+                            dep_pl_chg = dep_pl_chg or trt["platform_changed"]
+                        cancelled = cancelled or trt["cancelled"]
+                        rt_sources.add("transitous")
+                except Exception:
+                    pass
+            if arr_rt is None and arr_sched is not None:
+                try:
+                    trt = transitous.lookup_stop_rt(s_to["station"], arr_sched, tdata["train"], is_arrival=True, dest_hint=dest_hint)
+                    if trt:
+                        arr_rt = trt["rt"]
+                        arr_d = trt["delay_min"]
+                        if trt["platform"]:
+                            arr_pl = trt["platform"]
+                            arr_pl_sched = trt["platform_sched"] or arr_pl_sched
+                            arr_pl_chg = arr_pl_chg or trt["platform_changed"]
+                        cancelled = cancelled or trt["cancelled"]
+                        rt_sources.add("transitous")
+                except Exception:
+                    pass
+
         has_rt = dep_rt is not None or arr_rt is not None
         lr = {
             "train": tdata["train"],
             "from": s_from["station"] if s_from else lcfg["from"],
             "to": s_to["station"] if s_to else lcfg["to"],
             "live": has_rt,
+            "rt_source": "+".join(sorted(rt_sources)) if rt_sources else None,
             "dep_sched": dep_sched.isoformat() if dep_sched else None,
             "dep_rt": dep_rt.isoformat() if dep_rt else None,
             "dep_delay_min": dep_d,
-            "dep_platform": s_from["platform"] if s_from else None,
-            "dep_platform_sched": s_from["platform_sched"] if s_from else None,
-            "dep_platform_changed": s_from["platform_changed"] if s_from else False,
+            "dep_platform": dep_pl,
+            "dep_platform_sched": dep_pl_sched,
+            "dep_platform_changed": dep_pl_chg,
             "arr_sched": arr_sched.isoformat() if arr_sched else None,
             "arr_rt": arr_rt.isoformat() if arr_rt else None,
             "arr_delay_min": arr_d,
-            "arr_platform": s_to["platform"] if s_to else None,
-            "arr_platform_sched": s_to["platform_sched"] if s_to else None,
-            "arr_platform_changed": s_to["platform_changed"] if s_to else False,
+            "arr_platform": arr_pl,
+            "arr_platform_sched": arr_pl_sched,
+            "arr_platform_changed": arr_pl_chg,
             "cancelled": cancelled,
             "alerts": tdata["alerts"],
             "_dep_sched_dt": dep_sched,
@@ -381,8 +424,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 add_finding("CRIT", "MAJOR_DELAY", f"{tdata['train']} delayed +{max_d}m (dep {fmt_delay(dep_d)}, arr {fmt_delay(arr_d)})", f"delay:{tdata['train']}:{bucket}")
             elif max_d >= warn_delay:
                 add_finding("WARN", "DELAY", f"{tdata['train']} delayed +{max_d}m (dep {fmt_delay(dep_d)}, arr {fmt_delay(arr_d)})", f"delay:{tdata['train']}:{bucket}")
-            if s_from and s_from["platform_changed"]:
-                add_finding("WARN", "PLATFORM_CHANGE", f"{tdata['train']} at {lr['from']}: Pl {s_from['platform_sched']} -> {s_from['platform']}", f"pl:{tdata['train']}:{s_from['platform']}")
+            if dep_pl_chg:
+                add_finding("WARN", "PLATFORM_CHANGE", f"{tdata['train']} at {lr['from']}: Pl {dep_pl_sched} -> {dep_pl}", f"pl:{tdata['train']}:{dep_pl}")
             if not has_rt and dep_sched:
                 now = now_local()
                 win_start = dep_sched - timedelta(hours=2)
@@ -520,8 +563,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 continue
             ds = fmt_hm(datetime.fromisoformat(lr["dep_sched"])) if lr["dep_sched"] else "--:--"
             as_ = fmt_hm(datetime.fromisoformat(lr["arr_sched"])) if lr["arr_sched"] else "--:--"
-            dd = f" {fmt_delay(lr['dep_delay_min'])}" if lr["dep_delay_min"] else ""
-            ad = f" {fmt_delay(lr['arr_delay_min'])}" if lr["arr_delay_min"] else ""
+            dd = f" {fmt_delay(lr['dep_delay_min'])}" if lr["dep_delay_min"] is not None else ""
+            ad = f" {fmt_delay(lr['arr_delay_min'])}" if lr["arr_delay_min"] is not None else ""
             dpl = fmt_pl(lr.get("dep_platform"), lr.get("dep_platform_sched"), lr.get("dep_platform_changed", False))
             apl = fmt_pl(lr.get("arr_platform"), lr.get("arr_platform_sched"), lr.get("arr_platform_changed", False))
             dpl_s = f" ({dpl})" if dpl else ""
