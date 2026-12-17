@@ -56,6 +56,43 @@ from rail_lib.models import (
 )
 
 
+def _summarize_live_coverage(full_live: int, partial_live: int, total: int, noun: str) -> dict[str, Any]:
+    without_live = max(0, total - full_live - partial_live)
+    if total == 0:
+        return {"status": "NONE", "full_live": 0, "partial_live": 0, "without_live": 0, "total": 0, "warning": None}
+    if full_live == total:
+        return {
+            "status": "FULL",
+            "full_live": full_live,
+            "partial_live": 0,
+            "without_live": 0,
+            "total": total,
+            "warning": None,
+        }
+    if full_live == 0 and partial_live == 0:
+        return {
+            "status": "NONE",
+            "full_live": 0,
+            "partial_live": 0,
+            "without_live": total,
+            "total": total,
+            "warning": f"NO LIVE DATA: 0/{total} {noun} have live RT — all times are SCHEDULED ONLY (do not assume on time).",
+        }
+    parts = [f"{full_live}/{total} {noun} have full live RT"]
+    if partial_live:
+        parts.append(f"{partial_live} partial")
+    if without_live:
+        parts.append(f"{without_live} scheduled-only")
+    return {
+        "status": "PARTIAL",
+        "full_live": full_live,
+        "partial_live": partial_live,
+        "without_live": without_live,
+        "total": total,
+        "warning": f"PARTIAL LIVE DATA: {', '.join(parts)} — missing RT is UNKNOWN, not confirmed on time.",
+    }
+
+
 def _transfer_rt_label(arr_live: bool, dep_live: bool) -> str:
     if arr_live and dep_live:
         return " (live)"
@@ -163,6 +200,11 @@ def _enrich_plan_trips(data: dict[str, Any]) -> None:
         t["transfers"] = transfers
         t["status"] = trip_status
 
+    all_legs = [l for t in data.get("trips", []) for l in t.get("legs", [])]
+    full_live = sum(1 for l in all_legs if l.get("dep_live") and l.get("arr_live"))
+    partial_live = sum(1 for l in all_legs if bool(l.get("dep_live")) != bool(l.get("arr_live")))
+    data["live_coverage"] = _summarize_live_coverage(full_live, partial_live, len(all_legs), "legs")
+
 
 # ---------------------------------------------------------------------------
 # Command: plan
@@ -192,6 +234,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     mode = "arrive by" if args.arrive_by else "depart"
     print(f"{data['origin']} -> {data['destination']}  ({mode} {fmt_dt_short(when)}, via {data['engine']})")
+    cov = data.get("live_coverage") or {}
+    if cov.get("warning"):
+        print(f"WARNING: {cov['warning']}")
     trips = data["trips"]
     if not trips:
         print("No connections found.")
@@ -218,13 +263,15 @@ def cmd_plan(args: argparse.Namespace) -> int:
             apl_s = f" ({apl})" if apl else ""
             if leg["cancelled"]:
                 badge = "  [CANCELLED]"
-            elif leg.get("live"):
+            elif leg.get("dep_live") and leg.get("arr_live"):
                 srcs = sorted({s for s in (leg.get("dep_rt_source"), leg.get("arr_rt_source")) if s})
                 badge = f"  [live: {'+'.join(srcs)}]" if srcs else ""
-            elif leg.get("_in_active"):
-                badge = "  [no live RT]"
+            elif leg.get("dep_live"):
+                badge = f"  [PARTIAL RT: dep via {leg.get('dep_rt_source')}, arr unknown]"
+            elif leg.get("arr_live"):
+                badge = f"  [PARTIAL RT: arr via {leg.get('arr_rt_source')}, dep unknown]"
             else:
-                badge = ""
+                badge = "  [NO LIVE DATA — scheduled only]"
             print(f"  {li+1}. {ds}{dd} {leg['from']}{dpl_s} -> {as_}{ad} {leg['to']}{apl_s}  [{leg['train']}]{badge}")
             for al in leg["alerts"][:3]:
                 print(f"     ! [{al['kind']}] {al['head']}: {al['text'][:160]}")
@@ -442,6 +489,22 @@ def _enrich_train_stops(data: dict[str, Any], from_station: str | None, to_stati
 
     data["live"] = any(s.get("dep_rt") is not None or s.get("arr_rt") is not None for s in stops)
     data["rt_sources"] = sorted(rt_sources)
+    checked_stops = targets[:6] if targets else stops
+    full_st = sum(
+        1 for s in checked_stops
+        if (not s.get("arr_sched") or s.get("arr_rt") is not None)
+        and (not s.get("dep_sched") or s.get("dep_rt") is not None)
+        and (s.get("arr_rt") is not None or s.get("dep_rt") is not None)
+    )
+    part_st = sum(
+        1 for s in checked_stops
+        if (s.get("arr_rt") is not None or s.get("dep_rt") is not None)
+        and not (
+            (not s.get("arr_sched") or s.get("arr_rt") is not None)
+            and (not s.get("dep_sched") or s.get("dep_rt") is not None)
+        )
+    )
+    data["live_coverage"] = _summarize_live_coverage(full_st, part_st, len(checked_stops), "checked stops")
 
 
 # ---------------------------------------------------------------------------
@@ -468,8 +531,11 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     cncl = " [CANCELLED]" if data["cancelled"] else ""
     srcs = data.get("rt_sources") or []
-    rt_lbl = f" [live: {', '.join(srcs)}]" if data.get("live") and srcs else ("" if data.get("live") else " [scheduled only — no live RT]")
+    rt_lbl = f" [live: {', '.join(srcs)}]" if data.get("live") and srcs else ("" if data.get("live") else " [NO LIVE DATA — scheduled only]")
     print(f"{data['train']} ({data['date']}){cncl}{rt_lbl}")
+    cov = data.get("live_coverage") or {}
+    if cov.get("warning"):
+        print(f"WARNING: {cov['warning']}")
     if data.get("other_candidates") and not (args.from_station or args.to_station):
         print(f"  (Other matches: {'; '.join(data['other_candidates'][:3])} — pass --from/--to to disambiguate)")
     for al in data["alerts"]:
@@ -480,8 +546,8 @@ def cmd_train(args: argparse.Namespace) -> int:
             continue
         arr_s = fmt_hm(datetime.fromisoformat(s["arr_sched"])) if s["arr_sched"] else "     "
         dep_s = fmt_hm(datetime.fromisoformat(s["dep_sched"])) if s["dep_sched"] else "     "
-        ad = fmt_delay(s["arr_delay_min"])
-        dd = fmt_delay(s["dep_delay_min"])
+        ad = fmt_delay(s["arr_delay_min"]) if s["arr_delay_min"] is not None else ("sched" if s["arr_sched"] else "")
+        dd = fmt_delay(s["dep_delay_min"]) if s["dep_delay_min"] is not None else ("sched" if s["dep_sched"] else "")
         pl = fmt_pl(s["platform"], s["platform_sched"], s["platform_changed"])
         fl = " [CANCELLED]" if (s["arr_cancelled"] or s["dep_cancelled"]) else ""
         print(f"  {s['station']:30} | arr {arr_s} {ad:5} | dep {dep_s} {dd:5} | {pl}{fl}")
@@ -555,17 +621,23 @@ def cmd_board(args: argparse.Namespace) -> int:
     else:
         raise ValueError(f"Unknown board engine: {engine}")
 
+    entries = data.get("entries") or []
+    live_entries = sum(1 for r in entries if r.get("rt") is not None or r.get("cancelled"))
+    data["live_coverage"] = _summarize_live_coverage(live_entries, 0, len(entries), "board entries")
+
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
 
     label = "Arrivals" if args.type == "arr" else "Departures"
     print(f"{data['station']} ({label}, {fmt_dt_short(when)}, via {data['engine']})")
+    if data["live_coverage"].get("warning"):
+        print(f"WARNING: {data['live_coverage']['warning']}")
     if data.get("note"):
         print(f"  ({data['note']})")
-    for r in data["entries"]:
+    for r in entries:
         t_s = fmt_hm(datetime.fromisoformat(r["sched"])) if r["sched"] else "--:--"
-        d = fmt_delay(r["delay_min"])
+        d = fmt_delay(r["delay_min"]) if r["delay_min"] is not None else "sched"
         pl = fmt_pl(r["platform"], r["platform_sched"], r["platform_changed"])
         cncl = " [CANCELLED]" if r["cancelled"] else ""
         print(f"  {t_s} {d:5} | {r['train']:14} | {r['direction']:28} | {pl}{cncl}")
@@ -898,12 +970,18 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if args.only_changes and not changed:
         return 0
 
+    valid_legs = [lr for lr in leg_results if "error" not in lr]
+    w_full = sum(1 for lr in valid_legs if lr.get("dep_live") and lr.get("arr_live"))
+    w_part = sum(1 for lr in valid_legs if bool(lr.get("dep_live")) != bool(lr.get("arr_live")))
+    watch_cov = _summarize_live_coverage(w_full, w_part, len(valid_legs), "legs")
+
     payload = {
         "name": name,
         "checked_at": now_local().isoformat(),
         "date": date_str,
         "countries": sorted(countries),
         "overall": overall,
+        "live_coverage": watch_cov,
         "changed": changed,
         "recovered": recovered,
         "findings": findings,
@@ -918,6 +996,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     tag = f"{overall} (RECOVERED)" if recovered else overall
     cc_lbl = ",".join(sorted(countries))
     print(f"[{tag}] {name}  ({date_str}, checked {now_local().strftime('%H:%M')}, feeds: {cc_lbl})")
+    if watch_cov.get("warning"):
+        print(f"WARNING: {watch_cov['warning']}")
     if leg_results:
         for idx_l, lr in enumerate(leg_results):
             if "error" in lr:
@@ -936,11 +1016,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
             elif lr.get("dep_live") and lr.get("arr_live"):
                 rt_badge = f"  [live: {lr['rt_source']}]" if lr.get("rt_source") else ""
             elif lr.get("dep_live"):
-                rt_badge = f"  [partial RT: dep via {lr.get('dep_rt_source')}, arr unknown]"
+                rt_badge = f"  [PARTIAL RT: dep via {lr.get('dep_rt_source')}, arr unknown]"
             elif lr.get("arr_live"):
-                rt_badge = f"  [partial RT: arr via {lr.get('arr_rt_source')}, dep unknown]"
+                rt_badge = f"  [PARTIAL RT: arr via {lr.get('arr_rt_source')}, dep unknown]"
             else:
-                rt_badge = "  [no live RT]"
+                rt_badge = "  [NO LIVE DATA — scheduled only]"
             print(f"  {idx_l+1}. {ds}{dd} {lr['from']}{dpl_s} -> {as_}{ad} {lr['to']}{apl_s}  [{lr['train']}]{rt_badge}")
             if idx_l < len(leg_results) - 1 and "error" not in leg_results[idx_l + 1]:
                 nxt = leg_results[idx_l + 1]

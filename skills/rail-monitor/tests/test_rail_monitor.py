@@ -450,6 +450,21 @@ class TestWatchAttributionAndUnknownHandling(unittest.TestCase):
         self.assertEqual(leg["arr_rt_source"], "db-iris")
         self.assertIn("PARTIAL_LIVE_DATA", [f["code"] for f in payload["findings"]])
         self.assertEqual(payload["transfers"], [])
+        self.assertEqual(payload["live_coverage"]["status"], "PARTIAL")
+        self.assertIn("PARTIAL LIVE DATA", payload["live_coverage"]["warning"])
+
+    def test_live_coverage_helper_loud_warnings(self) -> None:
+        none_cov = rail._summarize_live_coverage(0, 0, 3, "legs")
+        self.assertEqual(none_cov["status"], "NONE")
+        self.assertIn("NO LIVE DATA", none_cov["warning"])
+
+        part_cov = rail._summarize_live_coverage(1, 1, 3, "legs")
+        self.assertEqual(part_cov["status"], "PARTIAL")
+        self.assertIn("PARTIAL LIVE DATA", part_cov["warning"])
+
+        full_cov = rail._summarize_live_coverage(3, 0, 3, "legs")
+        self.assertEqual(full_cov["status"], "FULL")
+        self.assertIsNone(full_cov["warning"])
 
 
 if __name__ == "__main__":

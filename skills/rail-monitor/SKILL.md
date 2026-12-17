@@ -51,6 +51,7 @@ Add `--json` to any subcommand for structured output.
 
 ## Agent Guidelines
 
+- **Always check `live_coverage` first** (present on `plan`, `train`, `board`, and `watch` in both text `WARNING:` banners and `--json`). Whenever `live_coverage.status` is `NONE` or `PARTIAL` (or a stop shows `sched` / `dep_live: false` / `arr_live: false`), **explicitly tell the user which trains/stops lack live data**. Never present scheduled-only times as "on time" or "all clear".
 - Ask for the actual travel date, origin/destination, train numbers, and transfer constraints when needed. Treat `examples/watch-config.example.json` strictly as a template, not a verified timetable.
 - Train numbers are not unique across Europe and ticket vendors may rename regional lines. Specify `--from`/`--to` when tracking a train and verify the returned stops match the intended route.
 - Report scheduled vs. live times, current platforms (flagging changes), source attribution (`dep_rt_source`/`arr_rt_source`), and effective transfer margins at every interchange. Missing live data (`NO_LIVE_DATA` or `PARTIAL_LIVE_DATA`) means status is **unknown**, not confirmed on time.
