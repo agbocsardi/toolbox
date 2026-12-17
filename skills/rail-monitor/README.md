@@ -7,8 +7,9 @@ Plan routes, inspect individual trains and live station boards, sweep national d
 `scripts/rail.py` uses a **core + country-adapter** design (`scripts/rail_lib/`), all without API keys or accounts:
 
 - **Core engines**
-  - **ÖBB HAFAS** (`hafas`, default): pan-European routing, train lookup/stop tracking, station boards, and live real-time data for DE/AT and many cross-border trains.
-  - **Transitous / MOTIS** (`transitous`): pan-European GTFS + GTFS-RT routing and live stop times across 30+ European countries (useful where HAFAS lacks domestic real-time feeds).
+  - **ÖBB HAFAS** (`hafas`, default): pan-European routing, train lookup/stop tracking, station boards, and live real-time data for DE/AT long-distance and cross-border trains.
+  - **DB IRIS** (`db-iris`): official German & cross-border station real-time XML (`iris.noncd.db.de`) covering all German operators (including regional/private operators) with live times, platform changes, cancellations, and delay reason codes.
+  - **Transitous / MOTIS** (`transitous`): pan-European GTFS + GTFS-RT routing and live stop times across 30+ European countries (automatic live fallback where HAFAS/IRIS lack RT; filters out `NO_RT_DATA` and untrusted `PROPAGATED` arrival estimates when origin RT is missing).
 - **Country adapters** (auto-selected in `watch` by traversed stop countries and in `board --engine auto`)
   - `NL` — Rijdende Treinen (NS disruptions & engineering works)
   - `DE` — DB InfraGO `strecken-info.de` (live German track faults & optional closures)

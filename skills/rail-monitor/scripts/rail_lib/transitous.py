@@ -56,6 +56,11 @@ def _has_real_rt(item: dict[str, Any], place: dict[str, Any], is_arrival: bool) 
     reason = place.get(reason_key)
     if reason == "NO_RT_DATA":
         return False
+    # Guard against stale PROPAGATED arrivals when the trip origin itself has NO_RT_DATA
+    if reason == "PROPAGATED":
+        origin_reason = (item.get("tripFrom") or {}).get("departureTimestampReason")
+        if origin_reason == "NO_RT_DATA":
+            return False
     return True
 
 
@@ -239,7 +244,7 @@ def lookup_stop_rt(
 
     train_up = re.sub(r"\s+", "", train_name.upper())
     digits_list = re.findall(r"\d+", train_name)
-    # NS series prefix (e.g. "IC 3117" -> "IC31", "31")
+    # NS series prefix (e.g. "IC 2810" -> "IC28", "28")
     series_prefix = f"{digits_list[0][:2]}" if digits_list and len(digits_list[0]) >= 4 else ""
     dest_tok = norm_text(dest_hint).split()[0] if dest_hint else ""
 
@@ -280,6 +285,7 @@ def lookup_stop_rt(
 
         pl = place.get("track") or place.get("scheduledTrack")
         pl_s = place.get("scheduledTrack")
+        reason_key = "arrivalTimestampReason" if is_arrival else "departureTimestampReason"
         cand = {
             "rt": tr,
             "delay_min": delay_minutes(ts, tr),
@@ -287,6 +293,8 @@ def lookup_stop_rt(
             "platform_sched": pl_s,
             "platform_changed": bool(pl and pl_s and pl != pl_s),
             "cancelled": bool(place.get("cancelled") or item.get("cancelled")),
+            "rt_reason": place.get(reason_key),
+            "source": "transitous",
         }
         if best is None or score > best[0]:
             best = (score, cand)
