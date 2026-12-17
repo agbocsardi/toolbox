@@ -17,7 +17,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import rail  # noqa: E402
-from rail_lib import iris, transitous  # noqa: E402
+from rail_lib import adapters, iris, transitous  # noqa: E402
 from rail_lib.models import TZ  # noqa: E402
 
 
@@ -123,6 +123,146 @@ class TestIrisParsing(unittest.TestCase):
         assert res is not None
         self.assertTrue(res["cancelled"])
         self.assertIsNone(res["rt"])
+
+    def test_line_name_fallback_and_cpth_diversion(self) -> None:
+        plan = ET.fromstring(
+            """
+            <timetable station="Border Bf" eva="8400999">
+              <s id="trip-4-1">
+                <tl c="RE" n="10001"/>
+                <dp pt="3001150805" pp="1a" l="RE10" ppth="Mid Bf|Hub Hbf"/>
+              </s>
+            </timetable>
+            """
+        )
+        fchg = {
+            "trip-4-1": ET.fromstring(
+                '<s id="trip-4-1"><dp ct="3001150812" cpth="Alt Bf|Hub Hbf" l="RE10"/></s>'
+            )
+        }
+        # Match by line name "RE 10" even without train number 10001
+        res = iris.parse_stop_rt_from_xml([plan], fchg, datetime(2030, 1, 15, 8, 5, tzinfo=TZ), "RE 10")
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res["delay_min"], 7)
+        self.assertTrue(any("diversion" in r.lower() for r in res["reasons"]))
+
+
+class TestNationalAdaptersHonesty(unittest.TestCase):
+    def test_ch_board_does_not_fabricate_delay_without_prognosis(self) -> None:
+        fake_payload = json.dumps({
+            "station": {"id": "8503000", "name": "Zürich HB"},
+            "stationboard": [
+                {
+                    "category": "IC",
+                    "number": "8",
+                    "to": "Bern",
+                    "stop": {
+                        "departure": "2030-01-15T10:02:00+0100",
+                        "delay": 0,
+                        "platform": "31",
+                        "prognosis": {"departure": None, "platform": None},
+                    },
+                },
+                {
+                    "category": "IR",
+                    "number": "36",
+                    "to": "Basel SBB",
+                    "stop": {
+                        "departure": "2030-01-15T10:08:00+0100",
+                        "delay": 3,
+                        "platform": "16",
+                        "prognosis": {"departure": "2030-01-15T10:11:00+0100", "platform": "17"},
+                    },
+                },
+            ],
+        }).encode("utf-8")
+
+        class _Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        with mock.patch("urllib.request.urlopen", return_value=_Resp(fake_payload)):
+            board = adapters.fetch_ch_board("Zürich HB", "dep", datetime(2030, 1, 15, 10, 0, tzinfo=TZ), limit=5)
+
+        e0, e1 = board["entries"]
+        self.assertIsNone(e0["rt"])
+        self.assertIsNone(e0["delay_min"])  # no prognosis -> unknown, not +0m!
+        self.assertEqual(e1["delay_min"], 3)
+        self.assertTrue(e1["platform_changed"])
+        self.assertEqual(e1["platform"], "17")
+
+    def test_be_lookup_skips_far_future_trains(self) -> None:
+        with mock.patch.object(adapters, "now_local", return_value=datetime(2030, 1, 15, 6, 0, tzinfo=TZ)):
+            # 5 hours ahead -> iRail would emit default delay=0, so lookup must refuse
+            res = adapters.lookup_stop_rt("BE", "Bruxelles Midi", datetime(2030, 1, 15, 11, 0, tzinfo=TZ), "IC 1234")
+        self.assertIsNone(res)
+
+
+class TestPlanEnrichment(unittest.TestCase):
+    def test_plan_enriches_active_leg_and_recomputes_broken_transfer(self) -> None:
+        data = {
+            "engine": "hafas",
+            "origin": "Border Station",
+            "destination": "Capital Hbf",
+            "trips": [
+                {
+                    "date": "20300115",
+                    "changes": 1,
+                    "status": "OK",
+                    "legs": [
+                        {
+                            "train": "RE10 (10001)",
+                            "from": "Border Station", "from_ext_id": "8400999",
+                            "to": "Hub Hbf", "to_ext_id": "8000999",
+                            "dep_sched": "2030-01-15T08:05:00+01:00", "dep_rt": None, "dep_delay_min": None,
+                            "dep_platform": "1a", "dep_platform_sched": "1a", "dep_platform_changed": False,
+                            "arr_sched": "2030-01-15T09:00:00+01:00", "arr_rt": None, "arr_delay_min": None,
+                            "arr_platform": "7", "arr_platform_sched": "7", "arr_platform_changed": False,
+                            "cancelled": False, "alerts": [],
+                        },
+                        {
+                            "train": "ICE 500",
+                            "from": "Hub Hbf", "from_ext_id": "8000999",
+                            "to": "Capital Hbf", "to_ext_id": "8000105",
+                            "dep_sched": "2030-01-15T09:12:00+01:00", "dep_rt": "2030-01-15T09:12:00+01:00", "dep_delay_min": 0,
+                            "dep_platform": "16", "dep_platform_sched": "16", "dep_platform_changed": False,
+                            "arr_sched": "2030-01-15T11:00:00+01:00", "arr_rt": "2030-01-15T11:00:00+01:00", "arr_delay_min": 0,
+                            "arr_platform": "4", "arr_platform_sched": "4", "arr_platform_changed": False,
+                            "cancelled": False, "alerts": [],
+                        },
+                    ],
+                    "transfers": [{"at": "Hub Hbf", "margin_min": 12, "status": "OK"}],
+                }
+            ],
+        }
+
+        def fake_iris(eva, sched_dt, train_name, is_arrival=False):
+            if not is_arrival:
+                return {
+                    "rt": datetime(2030, 1, 15, 8, 20, tzinfo=TZ), "delay_min": 15,
+                    "platform": "1a", "platform_sched": "1a", "platform_changed": False,
+                    "cancelled": False, "reasons": ["Signal failure (IRIS #19)"], "source": "db-iris",
+                }
+            return {
+                "rt": datetime(2030, 1, 15, 9, 15, tzinfo=TZ), "delay_min": 15,
+                "platform": "7", "platform_sched": "7", "platform_changed": False,
+                "cancelled": False, "reasons": ["Signal failure (IRIS #19)"], "source": "db-iris",
+            }
+
+        with (
+            mock.patch.object(rail, "now_local", return_value=datetime(2030, 1, 15, 8, 0, tzinfo=TZ)),
+            mock.patch.object(rail.iris, "lookup_stop_rt", side_effect=fake_iris),
+            mock.patch.object(rail.transitous, "lookup_stop_rt", return_value=None),
+        ):
+            rail._enrich_plan_trips(data)
+
+        trip = data["trips"][0]
+        self.assertEqual(trip["status"], "BROKEN")
+        self.assertEqual(trip["transfers"][0]["margin_min"], -3)
+        self.assertTrue(trip["transfers"][0]["live_margin"])
+        self.assertEqual(trip["legs"][0]["dep_rt_source"], "db-iris")
+        self.assertEqual(trip["legs"][0]["arr_rt_source"], "db-iris")
 
 
 class TestTransitousGuards(unittest.TestCase):
@@ -309,6 +449,7 @@ class TestWatchAttributionAndUnknownHandling(unittest.TestCase):
         self.assertIsNone(leg["dep_rt_source"])
         self.assertEqual(leg["arr_rt_source"], "db-iris")
         self.assertIn("PARTIAL_LIVE_DATA", [f["code"] for f in payload["findings"]])
+        self.assertEqual(payload["transfers"], [])
 
 
 if __name__ == "__main__":

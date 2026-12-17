@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from rail_lib import hafas, iris, transitous
 from rail_lib.adapters import ADAPTERS, disruption_countries, gather_disruptions
+from rail_lib.adapters import lookup_stop_rt as national_lookup_stop_rt
 from rail_lib.models import (
     CORRIDOR_PRESETS,
     eva_to_country,
@@ -53,6 +54,114 @@ from rail_lib.models import (
     now_local,
     parse_user_when,
 )
+
+
+def _transfer_rt_label(arr_live: bool, dep_live: bool) -> str:
+    if arr_live and dep_live:
+        return " (live)"
+    if arr_live or dep_live:
+        return " (partial RT)"
+    return " (scheduled)"
+
+
+def _enrich_plan_trips(data: dict[str, Any]) -> None:
+    """Enrich near-term `plan` legs lacking HAFAS RT via DB IRIS / national / Transitous."""
+    now = now_local()
+    for t in data.get("trips", []):
+        legs = t.get("legs") or []
+        for leg in legs:
+            dep_sched = datetime.fromisoformat(leg["dep_sched"]) if leg.get("dep_sched") else None
+            arr_sched = datetime.fromisoformat(leg["arr_sched"]) if leg.get("arr_sched") else None
+            # Only perform live RT fallback calls for legs within [-1h, +3h] of now
+            in_active = bool(dep_sched and (now - timedelta(hours=1) <= dep_sched <= now + timedelta(hours=3)))
+            if in_active and (leg.get("dep_rt") is None or leg.get("arr_rt") is None):
+                dest_hint = leg.get("to")
+                if leg.get("dep_rt") is None and dep_sched is not None:
+                    d_stop = {
+                        "station": leg["from"], "extId": leg.get("from_ext_id"),
+                        "dep_sched": leg.get("dep_sched"), "dep_rt": None, "dep_delay_min": None,
+                        "platform": leg.get("dep_platform"), "platform_sched": leg.get("dep_platform_sched"),
+                        "platform_changed": leg.get("dep_platform_changed"), "dep_cancelled": leg.get("cancelled"),
+                    }
+                    di = _enrich_stop_rt(d_stop, leg["train"], is_arrival=False, dest_hint=dest_hint)
+                    if di["rt"] is not None or di["cancelled"]:
+                        leg["dep_rt"] = di["rt"].isoformat() if di["rt"] else None
+                        leg["dep_delay_min"] = di["delay_min"]
+                        leg["dep_rt_source"] = di["source"]
+                        if di["platform"]:
+                            leg["dep_platform"] = di["platform"]
+                            leg["dep_platform_changed"] = leg["dep_platform_changed"] or di["platform_changed"]
+                        leg["cancelled"] = leg["cancelled"] or di["cancelled"]
+                        for rtxt in di["reasons"]:
+                            leg["alerts"].append({"kind": "IRIS", "head": "Delay", "text": rtxt})
+                elif leg.get("dep_rt") is not None:
+                    leg["dep_rt_source"] = data.get("engine", "hafas")
+
+                if leg.get("arr_rt") is None and arr_sched is not None:
+                    a_stop = {
+                        "station": leg["to"], "extId": leg.get("to_ext_id"),
+                        "arr_sched": leg.get("arr_sched"), "arr_rt": None, "arr_delay_min": None,
+                        "platform": leg.get("arr_platform"), "platform_sched": leg.get("arr_platform_sched"),
+                        "platform_changed": leg.get("arr_platform_changed"), "arr_cancelled": leg.get("cancelled"),
+                    }
+                    ai = _enrich_stop_rt(a_stop, leg["train"], is_arrival=True, dest_hint=dest_hint)
+                    # Anti-fabrication guard: drop Transitous PROPAGATED arrival if dep_rt is still unknown
+                    if leg.get("dep_rt") is None and ai["source"] == "transitous" and ai["rt_reason"] == "PROPAGATED":
+                        ai["rt"] = None
+                        ai["delay_min"] = None
+                        ai["source"] = None
+                    if ai["rt"] is not None or ai["cancelled"]:
+                        leg["arr_rt"] = ai["rt"].isoformat() if ai["rt"] else None
+                        leg["arr_delay_min"] = ai["delay_min"]
+                        leg["arr_rt_source"] = ai["source"]
+                        if ai["platform"]:
+                            leg["arr_platform"] = ai["platform"]
+                            leg["arr_platform_changed"] = leg["arr_platform_changed"] or ai["platform_changed"]
+                        leg["cancelled"] = leg["cancelled"] or ai["cancelled"]
+                        for rtxt in ai["reasons"]:
+                            if not any(a.get("text") == rtxt for a in leg["alerts"]):
+                                leg["alerts"].append({"kind": "IRIS", "head": "Delay", "text": rtxt})
+                elif leg.get("arr_rt") is not None:
+                    leg["arr_rt_source"] = data.get("engine", "hafas")
+            else:
+                if leg.get("dep_rt") is not None:
+                    leg.setdefault("dep_rt_source", data.get("engine", "hafas"))
+                if leg.get("arr_rt") is not None:
+                    leg.setdefault("arr_rt_source", data.get("engine", "hafas"))
+
+            leg["dep_live"] = leg.get("dep_rt") is not None
+            leg["arr_live"] = leg.get("arr_rt") is not None
+            leg["live"] = leg["dep_live"] or leg["arr_live"]
+            leg["_in_active"] = in_active
+
+        # Recompute transfer margins & trip status using enriched live times
+        transfers = []
+        trip_status = "OK"
+        for i in range(len(legs) - 1):
+            a_leg, b_leg = legs[i], legs[i + 1]
+            arr_eff = datetime.fromisoformat(a_leg["arr_rt"] or a_leg["arr_sched"]) if (a_leg.get("arr_rt") or a_leg.get("arr_sched")) else None
+            dep_eff = datetime.fromisoformat(b_leg["dep_rt"] or b_leg["dep_sched"]) if (b_leg.get("dep_rt") or b_leg.get("dep_sched")) else None
+            margin = int(round((dep_eff - arr_eff).total_seconds() / 60)) if (arr_eff and dep_eff) else None
+            if a_leg["cancelled"] or b_leg["cancelled"] or (margin is not None and margin < 0):
+                t_state, trip_status = "BROKEN", "BROKEN"
+            elif margin is not None and margin < 10:
+                t_state = "TIGHT"
+                if trip_status == "OK":
+                    trip_status = "TIGHT"
+            else:
+                t_state = "OK"
+            transfers.append({
+                "at": a_leg["to"],
+                "margin_min": margin,
+                "status": t_state,
+                "arr_live": a_leg["arr_live"],
+                "dep_live": b_leg["dep_live"],
+                "live_margin": bool(a_leg["arr_live"] and b_leg["dep_live"]),
+            })
+        if any(l["cancelled"] for l in legs):
+            trip_status = "BROKEN"
+        t["transfers"] = transfers
+        t["status"] = trip_status
 
 
 # ---------------------------------------------------------------------------
@@ -72,8 +181,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
             arrive_by=args.arrive_by, via=args.via, min_transfer=args.min_transfer,
             direct=args.direct, high_speed=args.high_speed, results=args.results,
         )
+    _enrich_plan_trips(data)
 
     if args.json:
+        for t in data.get("trips", []):
+            for l in t.get("legs", []):
+                l.pop("_in_active", None)
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
 
@@ -103,8 +216,16 @@ def cmd_plan(args: argparse.Namespace) -> int:
             apl = fmt_pl(leg["arr_platform"], leg["arr_platform_sched"], leg["arr_platform_changed"])
             dpl_s = f" ({dpl})" if dpl else ""
             apl_s = f" ({apl})" if apl else ""
-            cncl = "  [CANCELLED]" if leg["cancelled"] else ""
-            print(f"  {li+1}. {ds}{dd} {leg['from']}{dpl_s} -> {as_}{ad} {leg['to']}{apl_s}  [{leg['train']}]{cncl}")
+            if leg["cancelled"]:
+                badge = "  [CANCELLED]"
+            elif leg.get("live"):
+                srcs = sorted({s for s in (leg.get("dep_rt_source"), leg.get("arr_rt_source")) if s})
+                badge = f"  [live: {'+'.join(srcs)}]" if srcs else ""
+            elif leg.get("_in_active"):
+                badge = "  [no live RT]"
+            else:
+                badge = ""
+            print(f"  {li+1}. {ds}{dd} {leg['from']}{dpl_s} -> {as_}{ad} {leg['to']}{apl_s}  [{leg['train']}]{badge}")
             for al in leg["alerts"][:3]:
                 print(f"     ! [{al['kind']}] {al['head']}: {al['text'][:160]}")
             if li < len(t["transfers"]):
@@ -117,8 +238,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
                         if leg["arr_platform"] == nxt["dep_platform"]
                         else f", Pl {leg['arr_platform']} -> {nxt['dep_platform']}"
                     )
+                rt_lbl = _transfer_rt_label(tr.get("arr_live", False), tr.get("dep_live", False)) if (leg.get("_in_active") or nxt.get("_in_active") or tr.get("arr_live") or tr.get("dep_live")) else ""
                 tag = f"  [{tr['status']}]" if tr["status"] != "OK" else ""
-                print(f"     ↳ {fmt_wait(tr['margin_min'])} wait at {tr['at']}{pl_hint}{tag}")
+                print(f"     ↳ {fmt_wait(tr['margin_min'])} wait{rt_lbl} at {tr['at']}{pl_hint}{tag}")
     return 0
 
 
@@ -193,7 +315,31 @@ def _enrich_stop_rt(
         except Exception:
             pass
 
-    # 2. Transitous GTFS-RT fallback (covers domestic NL OpenOV and 30+ European countries)
+    # 2. National liveboard adapter fallback (BE iRail, CH OpenData)
+    cc = eva_to_country(ext_id) if ext_id else None
+    if cc in ("BE", "CH"):
+        try:
+            nrt = national_lookup_stop_rt(cc, stop["station"], sched_dt, train_name, is_arrival=is_arrival)
+            if nrt:
+                if nrt.get("platform"):
+                    pl = nrt["platform"]
+                    pl_sched = nrt.get("platform_sched") or pl_sched
+                    pl_chg = pl_chg or bool(nrt.get("platform_changed"))
+                return {
+                    "rt": nrt["rt"],
+                    "delay_min": nrt["delay_min"],
+                    "platform": pl,
+                    "platform_sched": pl_sched,
+                    "platform_changed": pl_chg,
+                    "cancelled": cancelled or bool(nrt.get("cancelled")),
+                    "source": nrt["source"],
+                    "rt_reason": None,
+                    "reasons": reasons,
+                }
+        except Exception:
+            pass
+
+    # 3. Transitous GTFS-RT fallback (covers domestic NL OpenOV and 30+ European countries)
     try:
         trt = transitous.lookup_stop_rt(
             stop["station"], sched_dt, train_name, is_arrival=is_arrival, dest_hint=dest_hint
@@ -353,16 +499,42 @@ def cmd_board(args: argparse.Namespace) -> int:
     engine = args.engine
 
     if engine == "auto":
-        # Auto-select dedicated national liveboard adapter: BE (iRail), CH (OpenData),
-        # DE (DB IRIS within 18h for full regional+long-distance RT), else HAFAS -> Transitous
+        # Auto-select dedicated national liveboard adapter:
+        # BE (iRail), CH (OpenData), DE (DB IRIS within 18h),
+        # NL (Transitous OpenOV within 18h, overlaid with DB IRIS for border stations),
+        # else HAFAS -> Transitous
         try:
             ext_id, st_name = hafas.resolve_station(args.station)
             cc = eva_to_country(ext_id)
+            within_18h = abs((when - now_local()).total_seconds()) <= 18 * 3600
             if cc and cc in ADAPTERS and ADAPTERS[cc].board is not None:
                 data = ADAPTERS[cc].board(st_name, args.type, when, args.limit, args.long_distance)  # type: ignore[misc]
-            elif cc == "DE" and abs((when - now_local()).total_seconds()) <= 18 * 3600:
+            elif cc == "DE" and within_18h:
                 try:
                     data = iris.board(ext_id, st_name, args.type, when, args.limit, args.long_distance)
+                except Exception:
+                    data = hafas.station_board(args.station, args.type, when, args.limit, args.long_distance)
+            elif cc == "NL" and within_18h:
+                try:
+                    data = transitous.board(st_name, args.type, when, args.limit, args.long_distance)
+                    # Overlay DB IRIS RT on border stations (e.g. Venlo, Arnhem) where DELFI drops RT
+                    is_arr = args.type == "arr"
+                    iris_used = False
+                    for entry in data.get("entries", []):
+                        if entry.get("rt") is None and entry.get("sched"):
+                            irt = iris.lookup_stop_rt(ext_id, datetime.fromisoformat(entry["sched"]), entry["train"], is_arrival=is_arr)
+                            if irt:
+                                entry["rt"] = irt["rt"].isoformat() if irt["rt"] else None
+                                entry["delay_min"] = irt["delay_min"]
+                                entry["cancelled"] = entry["cancelled"] or irt["cancelled"]
+                                if irt.get("platform"):
+                                    entry["platform"] = irt["platform"]
+                                    entry["platform_changed"] = entry["platform_changed"] or irt["platform_changed"]
+                                for rtxt in irt.get("reasons") or []:
+                                    entry["alerts"].append({"kind": "IRIS", "head": "Delay", "text": rtxt})
+                                iris_used = True
+                    if iris_used:
+                        data["engine"] = "transitous+db-iris"
                 except Exception:
                     data = hafas.station_board(args.station, args.type, when, args.limit, args.long_distance)
             else:
@@ -614,15 +786,26 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 add_finding("WARN", "TRAIN_HIM", f"{tdata['train']} alert: {al['head']} — {al['text'][:140]}", f"him:{tdata['train']}:{al['head'][:40]}")
 
     # 2. Check interchanges & auto-rescue on broken transfers
+    watch_transfers: list[dict[str, Any]] = []
     for i in range(len(leg_results) - 1):
         a, b = leg_results[i], leg_results[i + 1]
         if "error" in a or "error" in b:
+            watch_transfers.append({"at": a.get("to", "?"), "margin_min": None, "sched_margin_min": None, "arr_live": False, "dep_live": False, "live_margin": False})
             continue
         arr_eff, dep_eff = a.get("_arr_eff"), b.get("_dep_eff")
         arr_sched, dep_sched = a.get("_arr_sched_dt"), b.get("_dep_sched_dt")
         if arr_eff and dep_eff:
             margin = int(round((dep_eff - arr_eff).total_seconds() / 60))
             sched_margin = int(round((dep_sched - arr_sched).total_seconds() / 60)) if (arr_sched and dep_sched) else margin
+            a_live, b_live = bool(a.get("arr_live")), bool(b.get("dep_live"))
+            watch_transfers.append({
+                "at": a["to"],
+                "margin_min": margin,
+                "sched_margin_min": sched_margin,
+                "arr_live": a_live,
+                "dep_live": b_live,
+                "live_margin": bool(a_live and b_live),
+            })
             shrank = margin < sched_margin
             crit_floor = min(min_transfer, max(4, sched_margin - 2))
             if a["cancelled"] or b["cancelled"] or margin < 0 or (shrank and margin < crit_floor) or margin <= 3:
@@ -637,6 +820,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         pass
             elif shrank and margin < tight_transfer:
                 add_finding("WARN", "TRANSFER_TIGHT", f"Tight transfer at {a['to']} ({a['train']} -> {b['train']}): {margin}m left (sched {sched_margin}m)", f"xfer:{a['to']}:tight")
+        else:
+            watch_transfers.append({"at": a.get("to", "?"), "margin_min": None, "sched_margin_min": None, "arr_live": False, "dep_live": False, "live_margin": False})
 
     if legs_cfg and leg_results and leg_results[0].get("cancelled") and rescue_to and not rescues and not args.no_rescue:
         dep_t = leg_results[0].get("_dep_eff") or now_local()
@@ -723,6 +908,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         "recovered": recovered,
         "findings": findings,
         "legs": leg_results,
+        "transfers": watch_transfers,
         "rescues": rescues,
     }
     if args.json:
@@ -769,7 +955,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             if lr["arr_platform"] == nxt["dep_platform"]
                             else f", Pl {lr['arr_platform']} -> {nxt['dep_platform']}"
                         )
-                    print(f"     ↳ {fmt_wait(m)} wait at {lr['to']}{pl_hint}")
+                    rt_lbl = _transfer_rt_label(bool(lr.get("arr_live")), bool(nxt.get("dep_live")))
+                    print(f"     ↳ {fmt_wait(m)} wait{rt_lbl} at {lr['to']}{pl_hint}")
 
     if findings:
         print("\nAlerts:")

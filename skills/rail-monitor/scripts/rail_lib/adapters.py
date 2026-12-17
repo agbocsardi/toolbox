@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from .hafas import oebb_call
-from .models import APP_UA, TZ, UA, clean_station_name, now_local, strip_html
+from .models import APP_UA, TZ, UA, clean_station_name, delay_minutes, now_local, strip_html
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,8 @@ def fetch_ch_board(station: str, board_type: str, when: datetime, limit: int = 1
         rt_raw = prog.get("arrival") if board_type == "arr" else prog.get("departure")
         ts = datetime.fromisoformat(t_raw) if t_raw else None
         tr = datetime.fromisoformat(rt_raw) if rt_raw else None
-        delay_m = stop.get("delay")
+        # Only report delay_min when Swiss OpenData actually supplies a live prognosis timestamp
+        delay_m = delay_minutes(ts, tr) if (ts and tr) else None
         pl_s = stop.get("platform")
         pl_r = prog.get("platform") or pl_s
         rows.append({
@@ -296,7 +297,7 @@ def fetch_ch_board(station: str, board_type: str, when: datetime, limit: int = 1
             "direction": item.get("to", ""),
             "sched": ts.isoformat() if ts else None,
             "rt": tr.isoformat() if tr else None,
-            "delay_min": int(delay_m) if delay_m is not None else None,
+            "delay_min": delay_m,
             "platform": pl_r,
             "platform_sched": pl_s,
             "platform_changed": bool(pl_s and pl_r and pl_s != pl_r),
@@ -568,6 +569,64 @@ ADAPTERS: dict[str, CountryAdapter] = {
     "ES": CountryAdapter("ES", "ES:Renfe (GTFS-RT)", "Live Spanish rail service alerts", disruptions=fetch_es_disruptions),
     "IT": CountryAdapter("IT", "IT:Trenitalia (ViaggiaTreno)", "Live Italian infomobilità news", disruptions=fetch_it_disruptions),
 }
+
+
+def lookup_stop_rt(
+    country: str | None,
+    station: str,
+    sched_dt: datetime,
+    train_name: str,
+    is_arrival: bool = False,
+) -> dict[str, Any] | None:
+    """Query a national liveboard adapter (BE iRail, CH OpenData) for stop-level RT."""
+    if not country:
+        return None
+    cc = country.upper()
+    adapter = ADAPTERS.get(cc)
+    if adapter is None or adapter.board is None:
+        return None
+
+    # iRail emits delay=0 even far ahead; restrict BE stop RT lookup to active ±2h window
+    if cc == "BE":
+        delta_s = (sched_dt - now_local()).total_seconds()
+        if delta_s > 2 * 3600 or delta_s < -3600:
+            return None
+
+    btype = "arr" if is_arrival else "dep"
+    board_data = adapter.board(station, btype, sched_dt, 20, False)
+    want_nums = sorted(re.findall(r"\d+", train_name), key=len, reverse=True)
+    want_up = re.sub(r"\s+", "", train_name.upper())
+
+    for entry in board_data.get("entries", []):
+        if not entry.get("sched"):
+            continue
+        ts = datetime.fromisoformat(entry["sched"])
+        if abs((ts - sched_dt).total_seconds()) > 120:
+            continue
+        tr = datetime.fromisoformat(entry["rt"]) if entry.get("rt") else None
+        cancelled = bool(entry.get("cancelled"))
+        if tr is None and not cancelled:
+            continue
+
+        cand_up = re.sub(r"\s+", "", str(entry.get("train", "")).upper())
+        if want_nums and any(n in cand_up for n in want_nums if len(n) >= 2):
+            matched = True
+        else:
+            matched = cand_up == want_up
+        if not matched:
+            continue
+
+        return {
+            "rt": tr,
+            "delay_min": entry.get("delay_min"),
+            "platform": entry.get("platform"),
+            "platform_sched": entry.get("platform_sched"),
+            "platform_changed": bool(entry.get("platform_changed")),
+            "cancelled": cancelled,
+            "source": board_data.get("engine", cc.lower()),
+            "reasons": [],
+        }
+    return None
 
 
 def disruption_countries() -> list[str]:

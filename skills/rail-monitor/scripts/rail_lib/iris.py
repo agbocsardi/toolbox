@@ -132,18 +132,14 @@ def parse_stop_rt_from_xml(
     digits = re.findall(r"\d+", train_name)
     # Prefer the longest numeric token (e.g., "RE10 (10001)" -> "10001", "ICE 121" -> "121")
     want_nums = sorted(digits, key=len, reverse=True)
-    if not want_nums:
-        return None
-    primary_num = want_nums[0]
+    primary_num = want_nums[0] if want_nums else ""
+    want_line = re.sub(r"\s+", "", train_name.upper())
 
     best: tuple[int, dict[str, Any]] | None = None
     for root in plan_roots:
         for s in root.findall("s"):
             tl = s.find("tl")
             if tl is None:
-                continue
-            num = tl.attrib.get("n", "").strip()
-            if num != primary_num:
                 continue
             node = s.find(tag)
             if node is None:
@@ -152,6 +148,17 @@ def parse_stop_rt_from_xml(
             if pt is None:
                 continue
             if abs((pt - sched_dt).total_seconds()) > 120:
+                continue
+
+            num = tl.attrib.get("n", "").strip()
+            cat = tl.attrib.get("c", "").strip()
+            line = node.attrib.get("l", "").strip()
+            line_norm = re.sub(r"\s+", "", line.upper())
+            cat_num_norm = re.sub(r"\s+", "", f"{cat}{num}".upper())
+
+            num_matched = bool(primary_num and num == primary_num)
+            line_matched = bool(line_norm and (line_norm == want_line or want_line.startswith(line_norm)))
+            if not num_matched and not line_matched and cat_num_norm != want_line:
                 continue
 
             sid = s.attrib.get("id", "")
@@ -176,9 +183,9 @@ def parse_stop_rt_from_xml(
                 continue
 
             reasons = _extract_reasons(fc_node) or _extract_reasons(fc)
-            cat = tl.attrib.get("c", "").strip()
-            line = node.attrib.get("l", "").strip()
-            score = 2 if (cat and cat.upper() in train_name.upper()) or (line and line.upper() in train_name.upper()) else 1
+            if "cpth" in fc_node.attrib and not cancelled:
+                reasons.append("Route changed / diversion (IRIS cpth)")
+            score = 3 if num_matched and ((cat and cat.upper() in train_name.upper()) or line_matched) else (2 if num_matched else 1)
             cand = {
                 "rt": ct,
                 "delay_min": delay_minutes(pt, ct) if ct is not None else None,
